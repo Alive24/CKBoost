@@ -3,10 +3,18 @@ import { getEventHash, nip19, verifyEvent } from "nostr-tools";
 
 export const CKBOOST_EVENT_KIND = 30078;
 export const DEFAULT_NOSTR_RELAYS = [
-  "wss://relay.damus.io",
   "wss://relay.primal.net",
-  "wss://relay.nostr.net",
   "wss://nos.lol",
+  "wss://nostr.mom",
+  "wss://relay.libernet.app",
+  "wss://nostr.data.haus",
+  "wss://relay.ditto.pub",
+  "wss://relay.nostr.wirednet.jp",
+  "wss://nostr.mineracks.com",
+  "wss://nostr.azzamo.net",
+  "wss://relay.nostrcheck.me",
+  "wss://relay.nostr.net",
+  "wss://nostr.21crypto.ch/oscar",
 ] as const;
 export const DEFAULT_RELAY_TIMEOUT_MS = 5_000;
 export const DEFAULT_RELAY_QUORUM = 2;
