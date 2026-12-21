@@ -248,6 +248,47 @@ describe("buildQuestSubmissionExportData", () => {
     });
   });
 
+  it("limits concurrent Nostr reads so a large export does not overwhelm relay subscriptions", async () => {
+    let activeReads = 0;
+    const fetchSubmission = jest.fn(async (neventId: string) => {
+      activeReads += 1;
+      try {
+        if (activeReads > 8) throw new Error("Too many subscriptions");
+        await Promise.resolve();
+        if (neventId === "nevent1event0") throw new Error("Event unavailable");
+        return { content: "Exported response" };
+      } finally {
+        activeReads -= 1;
+      }
+    });
+    const submissions = Array.from({ length: 24 }, (_, index) =>
+      createSubmission(`0x${index.toString(16).padStart(2, "0")}`, {
+        submission_content: `nevent1event${index}`,
+      })
+    );
+
+    const exportData = await buildQuestSubmissionExportData({
+      campaignTitle: "Spring Campaign",
+      campaignTypeId: "0xcampaign",
+      quest: createQuest(),
+      submissions,
+      userDetails: new Map(),
+      fetchSubmission,
+    });
+
+    expect(fetchSubmission).toHaveBeenCalledTimes(submissions.length);
+    expect(
+      exportData.rows
+        .map((row) => row["Nostr Event Errors"])
+        .filter(Boolean)
+    ).toEqual(["nevent1event0: Event unavailable"]);
+    expect(
+      exportData.rows.filter(
+        (row) => row["Resolved Submission Content"] === "Exported response"
+      )
+    ).toHaveLength(submissions.length - 1);
+  });
+
   it("splits overlong text into clearly marked continuation rows without data loss", async () => {
     const overlongContent =
       "a".repeat(EXCEL_MAX_CELL_TEXT_LENGTH - 1) + "😀";

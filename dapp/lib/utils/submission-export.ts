@@ -12,6 +12,7 @@ type ExportCellValue = string | number | null;
 export const EXCEL_MAX_CELL_TEXT_LENGTH = 32_767;
 const EXPORT_ROW_TYPE_HEADER = "Export Row Type";
 const CONTINUATION_PART_HEADER = "Continuation Part";
+const MAX_CONCURRENT_NOSTR_EXPORT_FETCHES = 8;
 
 type SubmissionRecordWithUser = UserSubmissionRecordLike & {
   userTypeId: string;
@@ -470,6 +471,12 @@ export const buildQuestSubmissionExportData = async ({
       .filter(Boolean)
   );
   const fetchCache = new Map<string, Promise<FetchedSubmission | null>>();
+  // Each event lookup can open a subscription on every configured relay.
+  const fetchSlots = Array.from(
+    { length: MAX_CONCURRENT_NOSTR_EXPORT_FETCHES },
+    () => Promise.resolve()
+  );
+  let nextFetchSlot = 0;
   const cachedFetch: SubmissionFetcher | undefined = fetchSubmission
     ? (neventId) => {
         const cached = fetchCache.get(neventId);
@@ -477,7 +484,10 @@ export const buildQuestSubmissionExportData = async ({
           return cached;
         }
 
-        const request = fetchSubmission(neventId);
+        const slot = nextFetchSlot;
+        nextFetchSlot = (slot + 1) % fetchSlots.length;
+        const request = fetchSlots[slot].then(() => fetchSubmission(neventId));
+        fetchSlots[slot] = request.then(() => undefined, () => undefined);
         fetchCache.set(neventId, request);
         return request;
       }
