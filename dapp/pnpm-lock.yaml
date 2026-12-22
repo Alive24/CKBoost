@@ -144,8 +144,8 @@ importers:
         specifier: ^8.18.1
         version: 8.18.1
       '@usevellum/sdk':
-        specifier: 0.1.0
-        version: 0.1.0(typescript@5.9.3)(zod@3.25.76)
+        specifier: 0.2.2
+        version: 0.2.2(@ckb-ccc/core@1.19.1(typescript@5.9.3)(zod@3.25.76))(@ckb-ccc/did-ckb@0.2.9(typescript@5.9.3)(zod@3.25.76))
       ckb-claimable-pool-lock:
         specifier: file:../contracts/contracts/claimable-pool-lock/ts
         version: file:../contracts/contracts/claimable-pool-lock/ts(typescript@5.9.3)(zod@3.25.76)
@@ -2969,8 +2969,11 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@usevellum/sdk@0.1.0':
-    resolution: {integrity: sha512-DYVwVbmI97wSKXizaAeNMoGZf6HbHqEoLDofRlkpCBeSdCFHoq+HS3yaOTAP+2IGkZaPC/URg+t0HcvSUKsISQ==}
+  '@usevellum/sdk@0.2.2':
+    resolution: {integrity: sha512-VajcQoAHfAp9UBxpuL9C9/dZEYTem3lvZ9Cqhg6l+lcp1YR9qPqAjXE9XcQEWXtymCrJLJrUGuLfyhJZ8NVzWQ==}
+    peerDependencies:
+      '@ckb-ccc/core': ^1.19.1
+      '@ckb-ccc/did-ckb': ^0.2.9
 
   '@whatwg-node/disposablestack@0.0.6':
     resolution: {integrity: sha512-LOtTn+JgJvX8WfBVJtF08TGrdjuFzGJc4mkP8EdDI8ADbvO7kiexYep1o8dwnt0okb0jYclCDXF13xU7Ge4zSw==}
@@ -9696,17 +9699,11 @@ snapshots:
   '@unrs/resolver-binding-win32-x64-msvc@1.11.1':
     optional: true
 
-  '@usevellum/sdk@0.1.0(typescript@5.9.3)(zod@3.25.76)':
+  '@usevellum/sdk@0.2.2(@ckb-ccc/core@1.19.1(typescript@5.9.3)(zod@3.25.76))(@ckb-ccc/did-ckb@0.2.9(typescript@5.9.3)(zod@3.25.76))':
     dependencies:
       '@ckb-ccc/core': 1.19.1(typescript@5.9.3)(zod@3.25.76)
       '@ckb-ccc/did-ckb': 0.2.9(typescript@5.9.3)(zod@3.25.76)
       '@ipld/dag-cbor': 10.0.2
-    transitivePeerDependencies:
-      - bufferutil
-      - encoding
-      - typescript
-      - utf-8-validate
-      - zod
 
   '@whatwg-node/disposablestack@0.0.6':
     dependencies:
