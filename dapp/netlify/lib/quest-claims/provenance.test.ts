@@ -155,7 +155,7 @@ describe("deriveApprovalChange", () => {
 });
 
 describe("reconstructQuestCompletions", () => {
-  test("rejects an otherwise valid campaign from a foreign protocol instance", async () => {
+  function approvalFixture(approvedUsers: ccc.Hex[]) {
     const hash = (byte: string) => `0x${byte.repeat(64)}` as ccc.Hex;
     const controller = ccc.Script.from({
       codeHash: hash("a"),
@@ -163,9 +163,7 @@ describe("reconstructQuestCompletions", () => {
       args: "0x01",
     });
     const foreignProtocolTypeHash = hash("b");
-    const trustedProtocolTypeHash = hash("c");
     const campaignTypeId = hash("d");
-    const userTypeId = hash("e");
     const campaignType = ccc.Script.from({
       codeHash: CKBOOST_CAMPAIGN_TYPE_CODE_HASH,
       hashType: "type",
@@ -190,11 +188,14 @@ describe("reconstructQuestCompletions", () => {
     const nextCampaign = campaign(
       [
         quest({
-          accepted_submission_user_type_ids: [userTypeId],
-          completion_count: 1,
+          accepted_submission_user_type_ids: approvedUsers,
+          completion_count: approvedUsers.length,
         }),
       ],
-      { participants_count: 1, total_completions: 1 },
+      {
+        participants_count: approvedUsers.length,
+        total_completions: approvedUsers.length,
+      },
     );
     const campaignOriginHash = hash("1");
     const approvalTxHash = hash("2");
@@ -240,8 +241,10 @@ describe("reconstructQuestCompletions", () => {
         { previousOutput: { txHash: approvalTxHash, index: 1 } },
         { previousOutput: { txHash: controllerInputHash, index: 0 } },
       ],
-      outputs: [],
-      outputsData: [],
+      outputs: [
+        { capacity: 200n * 10n ** 8n, lock: controller, type: pointsType },
+      ],
+      outputsData: [ccc.hexFrom(ccc.numToBytes(100n, 16))],
     });
     const transactions = new Map<ccc.Hex, ccc.ClientTransactionResponse>([
       [
@@ -284,6 +287,52 @@ describe("reconstructQuestCompletions", () => {
       cell: { cellOutput: { lock: controller } },
     } as Awaited<ReturnType<typeof resolveDidCkb>>);
 
+    return {
+      client,
+      controller,
+      rewardTxHash,
+      protocol: foreignProtocolTypeHash,
+    };
+  }
+
+  test("checks all approved users in bounded batches and preserves the matching ID", async () => {
+    const users = Array.from({ length: 14 }, (_, i) =>
+      ccc.hexFrom(ccc.numToBytes(i, 32)),
+    );
+    const { client, controller, rewardTxHash, protocol } =
+      approvalFixture(users);
+    let active = 0;
+    let peak = 0;
+    const calls: string[] = [];
+    const other = ccc.Script.from({ ...controller, args: "0x02" });
+    Object.assign(client, {
+      findCells: async function* (query: { script: { args: ccc.Hex } }) {
+        const user = ccc.hexFrom(
+          ConnectedTypeID.decode(query.script.args).type_id,
+        );
+        calls.push(user);
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        yield { cellOutput: { lock: user === users[9] ? controller : other } };
+      },
+    });
+    const evidence = await reconstructQuestCompletions(
+      client,
+      { rewardClaimTxHash: rewardTxHash, subjectDid: "did:ckb:test" },
+      6,
+      protocol,
+    );
+    expect(calls).toEqual(users);
+    expect(peak).toBe(6);
+    expect(evidence).toMatchObject([
+      { payload: { ckboost_user_type_id: users[9] } },
+    ]);
+  });
+
+  test("rejects an otherwise valid campaign from a foreign protocol instance", async () => {
+    const { client, rewardTxHash } = approvalFixture([ccc.hexFrom(USER_A)]);
+    const trustedProtocolTypeHash = ccc.hexFrom(USER_B);
     await expect(
       reconstructQuestCompletions(
         client,
@@ -293,7 +342,8 @@ describe("reconstructQuestCompletions", () => {
       ),
     ).rejects.toMatchObject({
       code: "approval_provenance_invalid",
-      message: "Approval campaign does not belong to the configured CKBoost protocol.",
+      message:
+        "Approval campaign does not belong to the configured CKBoost protocol.",
     });
     expect(client.findCells).toBeUndefined();
   });

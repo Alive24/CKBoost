@@ -1,3 +1,5 @@
+/** @jest-environment node */
+
 import type { ccc } from "@ckb-ccc/core";
 
 import type { QuestClaimRequest } from "@/lib/vellum/quest-claims";
@@ -7,6 +9,7 @@ import {
   issueQuestClaims,
   type QuestClaimServiceDependencies,
 } from "./service";
+import { ClaimExecution, REQUEST_BUDGET_MS } from "./execution";
 import { MemoryQuestClaimStore } from "./memory-store";
 import type { IssuerLeaseRecord } from "./store";
 
@@ -143,6 +146,56 @@ describe("issueQuestClaims", () => {
     });
     expect(setup.prepare).toHaveBeenCalledTimes(1);
     expect(setup.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  test("recovers an uncertain broadcast after the deadline without signing or sending twice", async () => {
+    jest.useFakeTimers();
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const setup = fixture();
+      const execution = new ClaimExecution();
+      setup.broadcast.mockImplementationOnce(() =>
+        execution.measure(
+          "broadcast",
+          () =>
+            new Promise<ccc.Hex>((_, reject) => {
+              execution.signal.addEventListener("abort", () =>
+                reject(execution.signal.reason),
+              );
+            }),
+        ),
+      );
+      const first = execution.run(() =>
+        issueQuestClaims(request(), {}, setup.dependencies),
+      );
+      const failure = expect(first).rejects.toMatchObject({
+        code: "issuer_timeout",
+      });
+      await jest.advanceTimersByTimeAsync(REQUEST_BUDGET_MS);
+      await failure;
+      expect((await setup.store.getClaim(COMPLETION.key))?.value).toMatchObject(
+        {
+          status: "prepared",
+          signedTransaction: PREPARED.signedTransaction,
+          transactionHash: CLAIM_TX_HASH,
+        },
+      );
+      expect((await setup.store.getLease())?.value.transactionHash).toBe(
+        CLAIM_TX_HASH,
+      );
+      setup.setTransactionStatus("committed");
+      await expect(
+        issueQuestClaims(request(), {}, setup.dependencies),
+      ).resolves.toMatchObject({
+        complete: true,
+        claims: [{ transactionHash: CLAIM_TX_HASH }],
+      });
+      expect(setup.broadcast).toHaveBeenCalledTimes(1);
+      expect(setup.prepare).toHaveBeenCalledTimes(1);
+    } finally {
+      info.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   test("does not let a retry bind the completion to another DID", async () => {

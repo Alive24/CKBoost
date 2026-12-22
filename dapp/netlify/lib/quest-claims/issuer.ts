@@ -6,7 +6,6 @@ import {
   CKBOOST_ISSUER_DID,
   CKBOOST_QUEST_CLAIM_SCHEMA_HASH,
   claimScripts,
-  rpcUrl,
   type QuestClaimEnvironment,
 } from "./config";
 import type { CkboostQuestClaimPayload } from "./schema";
@@ -59,12 +58,8 @@ export function issuerCredential(environment: QuestClaimEnvironment): ccc.Hex {
 
 export async function createIssuerSigner(
   environment: QuestClaimEnvironment,
+  client: ccc.Client,
 ): Promise<EvmPrivateKeySigner> {
-  const client = new ccc.ClientPublicTestnet({
-    url: rpcUrl(environment),
-    fallbacks: [],
-    timeout: 10_000,
-  });
   const signer = new EvmPrivateKeySigner(client, issuerCredential(environment));
   const { resolveDidCkb } = await import("@ckb-ccc/did-ckb");
   const issuer = await resolveDidCkb({ client, did: CKBOOST_ISSUER_DID });
@@ -82,9 +77,7 @@ export async function createIssuerSigner(
 }
 
 export type QuestClaimIssuerDependencies = {
-  createSigner: (
-    environment: QuestClaimEnvironment,
-  ) => Promise<EvmPrivateKeySigner>;
+  createSigner: typeof createIssuerSigner;
   writeClaim: ClaimWriter;
 };
 
@@ -101,6 +94,7 @@ export async function prepareQuestClaim(
   payload: CkboostQuestClaimPayload,
   issuedAt: number,
   environment: QuestClaimEnvironment,
+  client: ccc.Client,
   dependencies: QuestClaimIssuerDependencies = defaultDependencies,
 ): Promise<PreparedQuestClaim> {
   if (!Number.isSafeInteger(issuedAt) || issuedAt <= 0) {
@@ -109,7 +103,7 @@ export async function prepareQuestClaim(
     );
   }
 
-  const signer = await dependencies.createSigner(environment);
+  const signer = await dependencies.createSigner(environment, client);
   const built = await dependencies.writeClaim({
     issuerSigner: signer,
     scripts: claimScripts,

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { getStore, type Store } from "@netlify/blobs";
 
+import type { ClaimExecution } from "./execution";
 import type { CkboostQuestClaimPayload } from "./schema";
 
 export type ClaimIssuanceRecord = {
@@ -77,7 +78,20 @@ export class NetlifyQuestClaimStore implements QuestClaimStore {
   private readonly store: Store;
 
   constructor(
-    store: Store = getStore({ name: STORE_NAME, consistency: "strong" }),
+    private readonly execution: ClaimExecution,
+    store: Store = getStore({
+      name: STORE_NAME,
+      consistency: "strong",
+      fetch: (input, init) => {
+        execution.check();
+        return fetch(input, {
+          ...init,
+          signal: init?.signal
+            ? AbortSignal.any([execution.signal, init.signal])
+            : execution.signal,
+        });
+      },
+    }),
   ) {
     this.store = store;
   }
@@ -85,20 +99,22 @@ export class NetlifyQuestClaimStore implements QuestClaimStore {
   getClaim(
     completionKey: string,
   ): Promise<StoredValue<ClaimIssuanceRecord> | null> {
-    return read(this.store, completionPath(completionKey));
+    return this.execution.measure("storage.getClaim", () =>
+      read<ClaimIssuanceRecord>(this.store, completionPath(completionKey)),
+    );
   }
 
   getLease(): Promise<StoredValue<IssuerLeaseRecord> | null> {
-    return read(this.store, ISSUER_LEASE_KEY);
+    return this.execution.measure("storage.getLease", () =>
+      read<IssuerLeaseRecord>(this.store, ISSUER_LEASE_KEY),
+    );
   }
 
   async createClaim(record: ClaimIssuanceRecord): Promise<boolean> {
-    const result = await this.store.setJSON(
-      completionPath(record.completionKey),
-      record,
-      {
+    const result = await this.execution.measure("storage.createClaim", () =>
+      this.store.setJSON(completionPath(record.completionKey), record, {
         onlyIfNew: true,
-      },
+      }),
     );
     return result.modified;
   }
@@ -108,27 +124,29 @@ export class NetlifyQuestClaimStore implements QuestClaimStore {
     etag: string,
     record: ClaimIssuanceRecord,
   ): Promise<boolean> {
-    const result = await this.store.setJSON(
-      completionPath(completionKey),
-      record,
-      {
+    const result = await this.execution.measure("storage.updateClaim", () =>
+      this.store.setJSON(completionPath(completionKey), record, {
         onlyIfMatch: etag,
-      },
+      }),
     );
     return result.modified;
   }
 
   async createLease(record: IssuerLeaseRecord): Promise<boolean> {
-    const result = await this.store.setJSON(ISSUER_LEASE_KEY, record, {
-      onlyIfNew: true,
-    });
+    const result = await this.execution.measure("storage.createLease", () =>
+      this.store.setJSON(ISSUER_LEASE_KEY, record, {
+        onlyIfNew: true,
+      }),
+    );
     return result.modified;
   }
 
   async updateLease(etag: string, record: IssuerLeaseRecord): Promise<boolean> {
-    const result = await this.store.setJSON(ISSUER_LEASE_KEY, record, {
-      onlyIfMatch: etag,
-    });
+    const result = await this.execution.measure("storage.updateLease", () =>
+      this.store.setJSON(ISSUER_LEASE_KEY, record, {
+        onlyIfMatch: etag,
+      }),
+    );
     return result.modified;
   }
 }

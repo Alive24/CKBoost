@@ -4,6 +4,7 @@ import {
   type QuestClaimRequest,
   type QuestClaimResponse,
 } from "@/lib/vellum/quest-claims";
+import { ClaimExecution } from "@/netlify/lib/quest-claims/execution";
 import { QuestClaimError } from "@/netlify/lib/quest-claims/errors";
 
 const logPrefix = "[vellum-quest-claim]";
@@ -30,7 +31,10 @@ async function vellumQuestClaim(incomingRequest: Request): Promise<Response> {
     });
   }
 
-  if (PORTABLE_QUEST_CLAIMS_PAUSED) {
+  if (
+    PORTABLE_QUEST_CLAIMS_PAUSED ||
+    process.env.CKBOOST_VELLUM_QUEST_CLAIMS_PAUSED === "true"
+  ) {
     return response(503, {
       success: false,
       error: "portable_claims_paused",
@@ -39,7 +43,36 @@ async function vellumQuestClaim(incomingRequest: Request): Promise<Response> {
     });
   }
 
-  const body = await incomingRequest.text();
+  const execution = new ClaimExecution();
+  try {
+    return await execution.run(() => processClaim(incomingRequest, execution));
+  } catch (error) {
+    if (error instanceof QuestClaimError) {
+      console.warn(logPrefix, "quest_claim_rejected", { code: error.code });
+      return response(error.statusCode, {
+        success: false,
+        error: error.code,
+        message: error.message,
+        retryAfterSeconds: error.retryAfterSeconds,
+      });
+    }
+    console.error(logPrefix, "quest_claim_failed", {
+      errorType: error instanceof Error ? error.name : "UnknownError",
+    });
+    return response(500, {
+      success: false,
+      error: "issuer_unavailable",
+      message: "The CKBoost Claim Cell issuer is unavailable.",
+      retryAfterSeconds: 30,
+    });
+  }
+}
+
+async function processClaim(
+  incomingRequest: Request,
+  execution: ClaimExecution,
+) {
+  const body = await execution.measure("body", () => incomingRequest.text());
   if (!body) {
     return response(400, {
       success: false,
@@ -59,42 +92,16 @@ async function vellumQuestClaim(incomingRequest: Request): Promise<Response> {
     });
   }
 
-  try {
-    const { issueQuestClaimsFromEnvironment } = await import(
-      "@/netlify/lib/quest-claims/runtime"
-    );
-    const result = await issueQuestClaimsFromEnvironment(claimRequest);
-    console.info(logPrefix, "quest_claim_processed", {
-      complete: result.complete,
-      claimCount: result.claims.length,
-      rewardClaimTxHash: claimRequest.rewardClaimTxHash,
-    });
-    return response(result.complete ? 200 : 202, result);
-  } catch (error) {
-    if (error instanceof QuestClaimError) {
-      console.warn(logPrefix, "quest_claim_rejected", {
-        code: error.code,
-        rewardClaimTxHash: claimRequest.rewardClaimTxHash,
-      });
-      return response(error.statusCode, {
-        success: false,
-        error: error.code,
-        message: error.message,
-        retryAfterSeconds: error.retryAfterSeconds,
-      });
-    }
-
-    console.error(logPrefix, "quest_claim_failed", {
-      errorType: error instanceof Error ? error.name : "UnknownError",
-      rewardClaimTxHash: claimRequest.rewardClaimTxHash,
-    });
-    return response(500, {
-      success: false,
-      error: "issuer_unavailable",
-      message: "The CKBoost Claim Cell issuer is unavailable.",
-      retryAfterSeconds: 30,
-    });
-  }
+  const { issueQuestClaimsFromEnvironment } = await execution.measure(
+    "runtime",
+    () => import("@/netlify/lib/quest-claims/runtime"),
+  );
+  const result = await issueQuestClaimsFromEnvironment(claimRequest, execution);
+  console.info(logPrefix, "quest_claim_processed", {
+    complete: result.complete,
+    claimCount: result.claims.length,
+  });
+  return response(result.complete ? 200 : 202, result);
 }
 
 export default vellumQuestClaim;
