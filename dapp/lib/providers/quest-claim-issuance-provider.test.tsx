@@ -26,7 +26,12 @@ const hash = `0x${"44".repeat(32)}`;
 const did = "did:ckb:tlitdhrdn7wdzmktk3kzhfua3ivpgiq2";
 const originalFetch = global.fetch;
 const post = jest.fn();
-const success = { success: true, complete: true, claims: [{}] };
+const success = {
+  success: true,
+  complete: true,
+  status: "confirmed",
+  claims: [{ transactionHash: `0x${"88".repeat(32)}`, outputIndex: 0 }],
+};
 const pending = { success: true, complete: false, status: "pending" };
 
 function result(status: number, body: unknown, retryAfter?: string) {
@@ -188,7 +193,9 @@ test("stops the whole queue on a server pause and keeps the previous attempt cou
   await act(async () =>
     registerQuestClaimIssuance(`0x${"22".repeat(32)}`, did),
   );
-  expect(saved()[0]).toMatchObject({ status: "paused", attempts: 0 });
+  expect(saved()).toContainEqual(
+    expect.objectContaining({ status: "paused", attempts: 0 }),
+  );
   expect(saved()).toHaveLength(2);
   page.unmount();
   mount();
@@ -238,19 +245,159 @@ test("drops terminal errors without polling or retrying an invalid record", asyn
   expect(saved()).toEqual([]);
 });
 
-test("a duplicate stored entry cannot reactivate an exhausted claim", async () => {
+test.each([true, false])(
+  "exhausted claims win over duplicate entries (first %s)",
+  async (first) => {
+    const entry = {
+      rewardClaimTxHash: hash,
+      subjectDid: did,
+      nextAttemptAt: 0,
+      status: "waiting",
+    };
+    const entries = [
+      { ...entry, attempts: 8 },
+      { ...entry, attempts: 0 },
+    ];
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(first ? entries : entries.reverse()),
+    );
+    mount();
+    await advance(86_400_000);
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.getByText("Retry")).toBeTruthy();
+  },
+);
+
+test("does not spend requests on reload when a retry cannot be persisted", async () => {
   const entry = {
     rewardClaimTxHash: hash,
     subjectDid: did,
+    attempts: 1,
     nextAttemptAt: 0,
     status: "waiting",
   };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify([entry]));
+  const save = jest
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new DOMException("Storage full", "QuotaExceededError");
+    });
+  try {
+    post.mockResolvedValue(result(504, null));
+    const page = mount();
+    await advance(0);
+    page.unmount();
+    mount();
+    await advance(0);
+    expect(post).not.toHaveBeenCalled();
+    save.mockRestore();
+    await act(async () => {
+      fireEvent.click(screen.getByText("Retry"));
+    });
+    await advance(86_400_000);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Retry")).toBeTruthy();
+  } finally {
+    save.mockRestore();
+  }
+});
+
+test("a failing manual retry does not permanently hide the next claim", async () => {
+  const second = `0x${"23".repeat(32)}`;
   localStorage.setItem(
     STORAGE_KEY,
-    JSON.stringify([{ ...entry, attempts: 8 }, { ...entry, attempts: 0 }]),
+    JSON.stringify(
+      [hash, second].map((rewardClaimTxHash) => ({
+        rewardClaimTxHash,
+        subjectDid: did,
+        attempts: 5,
+        nextAttemptAt: 0,
+        status: "manual",
+      })),
+    ),
+  );
+  post.mockResolvedValue(result(504, null));
+  mount();
+  for (const expected of [hash, second]) {
+    await act(async () => {
+      fireEvent.click(screen.getByText("Retry"));
+    });
+    expect(JSON.parse(post.mock.lastCall[1].body).rewardClaimTxHash).toBe(
+      expected,
+    );
+  }
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+test("an empty confirmation cannot discard a pending claim", async () => {
+  post.mockResolvedValue(
+    result(200, { ...success, status: "confirmed", claims: [] }),
   );
   mount();
-  await advance(86_400_000);
-  expect(post).not.toHaveBeenCalled();
-  expect(screen.getByText("Retry")).toBeTruthy();
+  await queue();
+  expect(saved()[0]).toMatchObject({ status: "waiting", attempts: 1 });
+});
+
+test("two tabs sharing the last attempt only post once", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+  const request = jest.fn((key, edit) => {
+    expect(key).toBe(STORAGE_KEY);
+    return Promise.resolve().then(edit);
+  });
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: { request },
+  });
+  try {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          rewardClaimTxHash: hash,
+          subjectDid: did,
+          attempts: 4,
+          nextAttemptAt: 0,
+          status: "waiting",
+        },
+      ]),
+    );
+    post.mockResolvedValue(result(504, null));
+    mount();
+    mount();
+    await advance(0);
+    expect(request).toHaveBeenCalledWith(STORAGE_KEY, expect.any(Function));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(saved()[0]).toMatchObject({ status: "manual", attempts: 5 });
+  } finally {
+    if (descriptor) Object.defineProperty(navigator, "locks", descriptor);
+    else Reflect.deleteProperty(navigator, "locks");
+  }
+});
+
+test("a new claim with unavailable storage explains how to recover in this tab", async () => {
+  const save = jest
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new DOMException("Storage unavailable", "SecurityError");
+    });
+  try {
+    mockToast.mockClear();
+    mount();
+    await queue();
+    expect(post).not.toHaveBeenCalled();
+    expect(mockToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        description: expect.stringContaining("before leaving this page"),
+      }),
+    );
+    post.mockResolvedValue(result(200, success));
+    await act(async () => {
+      fireEvent.click(screen.getByText("Retry"));
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Retry")).toBeNull();
+  } finally {
+    save.mockRestore();
+  }
 });

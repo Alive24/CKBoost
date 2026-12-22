@@ -288,7 +288,12 @@ test("manual recovery sends the original pair without a wallet or Points transac
     ok: true,
     status: 200,
     headers: { get: () => null },
-    json: async () => ({ success: true, complete: true, claims: [{}] }),
+    json: async () => ({
+      success: true,
+      complete: true,
+      status: "confirmed",
+      claims: [{ transactionHash: `0x${"55".repeat(32)}`, outputIndex: 0 }],
+    }),
   });
   try {
     render(

@@ -154,10 +154,14 @@ so the function also receives a Blobs context.
   reward transaction. Delays start at 15 seconds and double up to 120 seconds.
   Longer `Retry-After` or `retryAfterSeconds` values take priority. Reloads
   preserve the attempt count and next attempt time in local storage.
+  Browsers with Web Locks serialize queue updates across tabs. If storing
+  an attempt fails, automatic retries stop. Use manual recovery in that tab
+  before leaving the page. Unsaved changes cannot survive a reload.
 - After the limit, use **Retry portable claim** next to Points in the same
   browser. Each click only retries the saved reward hash and DID once, after
   any server delay. It does not sign or resubmit the reward transaction.
-  Validation errors and binding conflicts are terminal.
+  Pending retries move behind other ready claims. Validation errors and
+  binding conflicts are terminal.
 - The function returns HTTP 503 with `issuer_timeout` and a 60-second retry
   hint after 22 seconds. Check `quest_claim_timings` in Netlify logs for
   elapsed time, pending operations and per-stage counts, totals and maxima.

@@ -58,16 +58,54 @@ export function QuestClaimIssuanceProvider({
 
   const current = React.useCallback(() => memory.current ?? readQueue(), []);
   const updateRecords = React.useCallback(
-    (update: (queue: QueueRecord[]) => QueueRecord[]) => {
-      const next = update(current());
+    async (update: (queue: QueueRecord[]) => QueueRecord[] | undefined) => {
+      const edit = () => {
+        const latest = current();
+        const next = update(latest);
+        if (!next) {
+          setRecords(latest);
+          return "skipped" as const;
+        }
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+          memory.current = null;
+        } catch {
+          if (
+            !memory.current &&
+            next.some((item) => item.status !== "paused")
+          ) {
+            toast({
+              title: "Portable claim needs a manual retry",
+              description:
+                "Browser storage is unavailable. Retry next to Points before leaving this page.",
+            });
+          }
+          memory.current = next.map((item) =>
+            item.status === "paused"
+              ? item
+              : {
+                  ...item,
+                  status: "manual",
+                  nextAttemptAt:
+                    item.status === "issuing" ? 0 : item.nextAttemptAt,
+                },
+          );
+          setRecords(memory.current);
+          return "memory" as const;
+        }
+        setRecords(next);
+        return "saved" as const;
+      };
+      // Release the cross-tab lock before making the request.
       try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        memory.current = next;
+        if (navigator.locks)
+          return await navigator.locks.request(STORAGE_KEY, edit);
+      } catch (error) {
+        if (!(error instanceof DOMException)) throw error;
       }
-      setRecords(next);
+      return edit();
     },
-    [current],
+    [current, toast],
   );
 
   React.useEffect(() => {
@@ -83,7 +121,7 @@ export function QuestClaimIssuanceProvider({
     window.addEventListener("storage", onStorage);
     setQuestClaimQueueRegistrar(({ rewardClaimTxHash, subjectDid }) => {
       const hash = rewardClaimTxHash.toLowerCase();
-      updateRecords((queue) =>
+      void updateRecords((queue) =>
         queue.some((record) => record.rewardClaimTxHash === hash)
           ? queue
           : [
@@ -105,49 +143,57 @@ export function QuestClaimIssuanceProvider({
     };
   }, [current, updateRecords]);
 
-  const issue = React.useCallback(
+  const processClaim = React.useCallback(
     async (candidate: QueueRecord) => {
-      if (processing.current || PORTABLE_QUEST_CLAIMS_PAUSED || paused) return;
       const { rewardClaimTxHash, subjectDid } = candidate;
-      const queue = current();
-      const stored = queue.find(
-        (item) => item.rewardClaimTxHash === rewardClaimTxHash,
-      );
-      const suspended = queue.some((record) => record.status === "paused");
+      const isManual = candidate.status === "manual";
+      const attempts = candidate.attempts + 1;
+      const reservation = await updateRecords((queue) => {
+        if (queue.some((item) => item.status === "paused")) {
+          setPaused(true);
+          return;
+        }
+        const stored = queue.find(
+          (item) => item.rewardClaimTxHash === rewardClaimTxHash,
+        );
+        if (
+          !stored ||
+          stored.subjectDid !== subjectDid ||
+          stored.attempts !== candidate.attempts ||
+          stored.status !== candidate.status ||
+          stored.nextAttemptAt > Date.now()
+        )
+          return;
+        return queue.map((item) =>
+          item !== stored
+            ? item
+            : {
+                ...stored,
+                attempts,
+                status: isManual ? "manual" : "issuing",
+                nextAttemptAt:
+                  Date.now() + CLIENT_TIMEOUT_MS + backoffMs(attempts),
+              },
+        );
+      });
       if (
-        suspended ||
-        !stored ||
-        stored.subjectDid !== subjectDid ||
-        stored.attempts !== candidate.attempts ||
-        stored.status !== candidate.status ||
-        stored.nextAttemptAt > Date.now()
+        reservation === "skipped" ||
+        (reservation === "memory" && !isManual)
       ) {
-        if (suspended) setPaused(true);
-        setRecords(queue);
         return;
       }
-
-      processing.current = true;
-      const attempts = stored.attempts + 1;
-      const replace = (next?: QueueRecord) =>
-        updateRecords((items) =>
-          items.flatMap((item) => {
-            if (
-              item.rewardClaimTxHash !== rewardClaimTxHash ||
-              item.subjectDid !== subjectDid ||
-              item.attempts > attempts
-            )
-              return [item];
-            return next ? [next] : [];
-          }),
-        );
-      // Reserve the attempt before sending so a reload cannot reset the budget.
-      replace({
-        ...stored,
-        attempts,
-        status: "issuing",
-        nextAttemptAt: Date.now() + CLIENT_TIMEOUT_MS + backoffMs(attempts),
-      });
+      const finish = (next?: QueueRecord) =>
+        updateRecords((items) => {
+          const index = items.findIndex(
+            (item) =>
+              item.rewardClaimTxHash === rewardClaimTxHash &&
+              item.subjectDid === subjectDid &&
+              item.attempts === attempts,
+          );
+          if (index < 0) return;
+          const others = items.filter((_, i) => i !== index);
+          return next ? [...others, next] : others;
+        });
       const controller = new AbortController();
       const timeout = window.setTimeout(
         () => controller.abort(),
@@ -165,8 +211,8 @@ export function QuestClaimIssuanceProvider({
         delay = retryDelayMs(response, body);
         if (!body.success && body.error === "portable_claims_paused") {
           setPaused(true);
-          replace({
-            ...stored,
+          await finish({
+            ...candidate,
             status: "paused",
             nextAttemptAt: Date.now() + Math.max(delay, 300_000),
           });
@@ -176,9 +222,17 @@ export function QuestClaimIssuanceProvider({
           response.status === 200 &&
           body.success &&
           body.complete === true &&
-          Array.isArray(body.claims)
+          body.status === "confirmed" &&
+          Array.isArray(body.claims) &&
+          body.claims.length > 0 &&
+          body.claims.every(
+            (claim) =>
+              /^0x[0-9a-f]{64}$/.test(claim?.transactionHash) &&
+              Number.isSafeInteger(claim.outputIndex) &&
+              claim.outputIndex >= 0,
+          )
         ) {
-          replace();
+          await finish();
           toast({
             title: "Portable quest claim confirmed",
             description: `${body.claims.length} Claim Cell${body.claims.length === 1 ? "" : "s"} issued.`,
@@ -189,7 +243,7 @@ export function QuestClaimIssuanceProvider({
           !body.success &&
           !shouldRetryQuestClaimResponse(response.status, body)
         ) {
-          replace();
+          await finish();
           toast({
             title: "Portable quest claim failed",
             description: body.message,
@@ -201,12 +255,11 @@ export function QuestClaimIssuanceProvider({
         // Network failures and browser timeouts use the same persisted budget.
       } finally {
         window.clearTimeout(timeout);
-        processing.current = false;
       }
 
-      const manual = attempts >= MAX_ATTEMPTS;
-      replace({
-        ...stored,
+      const manual = isManual || attempts >= MAX_ATTEMPTS;
+      await finish({
+        ...candidate,
         attempts,
         status: manual ? "manual" : "waiting",
         nextAttemptAt:
@@ -220,10 +273,24 @@ export function QuestClaimIssuanceProvider({
         });
       }
     },
-    [current, paused, toast, updateRecords],
+    [toast, updateRecords],
   );
 
   const [tick, wake] = React.useReducer((tick: number) => tick + 1, 0);
+  const issue = React.useCallback(
+    async (candidate: QueueRecord) => {
+      if (processing.current || PORTABLE_QUEST_CLAIMS_PAUSED || paused) return;
+      processing.current = true;
+      try {
+        await processClaim(candidate);
+      } finally {
+        processing.current = false;
+        wake();
+      }
+    },
+    [paused, processClaim],
+  );
+
   React.useEffect(() => {
     if (PORTABLE_QUEST_CLAIMS_PAUSED || paused || processing.current) return;
     const now = Date.now();

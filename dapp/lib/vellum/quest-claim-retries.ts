@@ -43,8 +43,7 @@ export function readQueue(): QueueRecord[] {
     if (!value) return [];
     const parsed: unknown = JSON.parse(value);
     if (!Array.isArray(parsed)) return [];
-    const records: QueueRecord[] = [];
-    const seen = new Set<string>();
+    const records = new Map<string, QueueRecord>();
     for (const item of parsed) {
       if (
         !item ||
@@ -56,32 +55,35 @@ export function readQueue(): QueueRecord[] {
           rewardClaimTxHash: item.rewardClaimTxHash,
           subjectDid: item.subjectDid,
         });
-        if (seen.has(request.rewardClaimTxHash)) continue;
-        seen.add(request.rewardClaimTxHash);
-        const attempts =
-          Number.isSafeInteger(item.attempts) && item.attempts >= 0
-            ? item.attempts
-            : 0;
-        const nextAttemptAt = Number.isFinite(item.nextAttemptAt)
-          ? item.nextAttemptAt
-          : 0;
-        const paused = item.status === "paused" && nextAttemptAt > Date.now();
-        records.push({
-          ...request,
+        const existing = records.get(request.rewardClaimTxHash);
+        const attempts = Math.max(
+          existing?.attempts ?? 0,
+          Number.isSafeInteger(item.attempts) ? item.attempts : 0,
+        );
+        const nextAttemptAt = Math.max(
+          existing?.nextAttemptAt ?? 0,
+          Number.isFinite(item.nextAttemptAt) ? item.nextAttemptAt : 0,
+        );
+        const paused =
+          existing?.status === "paused" ||
+          (item.status === "paused" && nextAttemptAt > Date.now());
+        const manual =
+          existing?.status === "manual" ||
+          item.status === "manual" ||
+          attempts >= MAX_ATTEMPTS ||
+          (existing && existing.subjectDid !== request.subjectDid);
+        records.set(request.rewardClaimTxHash, {
+          ...(existing ?? request),
           attempts,
           nextAttemptAt,
-          createdAt: item.createdAt || Date.now(),
-          status: paused
-            ? "paused"
-            : attempts >= MAX_ATTEMPTS || item.status === "manual"
-              ? "manual"
-              : "waiting",
+          createdAt: existing?.createdAt ?? item.createdAt ?? Date.now(),
+          status: paused ? "paused" : manual ? "manual" : "waiting",
         });
       } catch {
         // A corrupt entry must not hide other pending rewards.
       }
     }
-    return records;
+    return [...records.values()];
   } catch {
     return [];
   }
