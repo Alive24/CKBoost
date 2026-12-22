@@ -401,3 +401,102 @@ test("a new claim with unavailable storage explains how to recover in this tab",
     save.mockRestore();
   }
 });
+
+test.each(["storage event", "lock acquisition"])(
+  "manual recovery keeps the other tab's claim and schedule after %s",
+  async (when) => {
+    const other = {
+      rewardClaimTxHash: `0x${"77".repeat(32)}`,
+      subjectDid: did,
+      attempts: 3,
+      createdAt: Date.now() - 90_000,
+      nextAttemptAt: Date.now() + 60_000,
+      status: "waiting",
+    };
+    mount();
+    post.mockResolvedValue(result(200, success));
+    const save = jest
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      });
+    try {
+      await queue();
+    } finally {
+      save.mockRestore();
+    }
+    expect(post).not.toHaveBeenCalled();
+    const newValue = JSON.stringify([other]);
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+    if (when === "storage event") {
+      localStorage.setItem(STORAGE_KEY, newValue);
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: STORAGE_KEY, newValue }),
+        );
+      });
+    } else {
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async (key: string, edit: () => unknown) => {
+            if (localStorage.getItem(key) === null)
+              localStorage.setItem(key, newValue);
+            return edit();
+          },
+        },
+      });
+    }
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByText("Retry"));
+      });
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "locks", descriptor);
+      else Reflect.deleteProperty(navigator, "locks");
+    }
+    await advance(59_999);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(post.mock.calls[0][1].body)).toEqual({
+      rewardClaimTxHash: hash,
+      subjectDid: did,
+    });
+    expect(saved()).toEqual([other]);
+    await advance(1);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(post.mock.calls[1][1].body).rewardClaimTxHash).toBe(
+      other.rewardClaimTxHash,
+    );
+    expect(saved()).toEqual([]);
+  },
+);
+
+test("recovery does not restore a claim another tab removed", async () => {
+  const previous = {
+    rewardClaimTxHash: hash,
+    subjectDid: did,
+    attempts: 1,
+    nextAttemptAt: 0,
+    status: "waiting",
+  };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify([previous]));
+  const save = jest
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementationOnce(() => {
+      throw new DOMException("Storage full", "QuotaExceededError");
+    });
+  try {
+    mount();
+    await advance(0);
+  } finally {
+    save.mockRestore();
+  }
+  expect(screen.getByText("Retry")).toBeTruthy();
+  localStorage.setItem(STORAGE_KEY, "[]");
+  await act(async () => {
+    fireEvent.click(screen.getByText("Retry"));
+  });
+  expect(screen.queryByText("Retry")).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+  expect(saved()).toEqual([]);
+});

@@ -37,12 +37,12 @@ export function retryDelayMs(response: Response, body: QuestClaimResponse) {
   );
 }
 
-export function readQueue(): QueueRecord[] {
+export function readQueue(): QueueRecord[] | null {
   try {
     const value = window.localStorage.getItem(STORAGE_KEY);
-    if (!value) return [];
+    if (value === null) return [];
     const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return null;
     const records = new Map<string, QueueRecord>();
     for (const item of parsed) {
       if (
@@ -85,6 +85,6 @@ export function readQueue(): QueueRecord[] {
     }
     return [...records.values()];
   } catch {
-    return [];
+    return null;
   }
 }

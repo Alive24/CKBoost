@@ -20,6 +20,11 @@ import {
   type QueueRecord,
 } from "@/lib/vellum/quest-claim-retries";
 
+type PendingEdit = {
+  before?: QueueRecord;
+  after?: QueueRecord;
+};
+
 const ClaimQueueContext = React.createContext<{
   paused: boolean;
   manual?: QueueRecord;
@@ -54,43 +59,71 @@ export function QuestClaimIssuanceProvider({
   const [records, setRecords] = React.useState<QueueRecord[]>([]);
   const [paused, setPaused] = React.useState(false);
   const processing = React.useRef(false);
-  const memory = React.useRef<QueueRecord[] | null>(null);
+  const pending = React.useRef(new Map<string, PendingEdit>());
 
-  const current = React.useCallback(() => memory.current ?? readQueue(), []);
+  const current = React.useCallback(() => {
+    const saved = readQueue();
+    const items = new Map(saved?.map((item) => [item.rewardClaimTxHash, item]));
+    for (const [hash, { before, after }] of pending.current) {
+      const stored = items.get(hash);
+      // A newer reservation or removal in another tab takes precedence.
+      if (
+        saved &&
+        (stored?.subjectDid !== before?.subjectDid ||
+          stored?.attempts !== before?.attempts ||
+          stored?.nextAttemptAt !== before?.nextAttemptAt ||
+          stored?.status !== before?.status)
+      ) {
+        pending.current.delete(hash);
+        continue;
+      }
+      items.delete(hash);
+      if (after) items.set(hash, after);
+    }
+    return { queue: [...items.values()], readable: saved !== null };
+  }, []);
+
   const updateRecords = React.useCallback(
-    async (update: (queue: QueueRecord[]) => QueueRecord[] | undefined) => {
+    async (
+      hash: string,
+      update: (queue: QueueRecord[]) => QueueRecord[] | undefined,
+    ) => {
       const edit = () => {
-        const latest = current();
-        const next = update(latest);
+        const { queue, readable } = current();
+        const next = update(queue);
         if (!next) {
-          setRecords(latest);
+          setRecords(queue);
           return "skipped" as const;
         }
         try {
+          if (!readable) throw new Error("Cannot read the saved claim queue.");
           window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-          memory.current = null;
+          pending.current.clear();
         } catch {
-          if (
-            !memory.current &&
-            next.some((item) => item.status !== "paused")
-          ) {
+          const matches = (item: QueueRecord) =>
+            item.rewardClaimTxHash === hash;
+          const change = pending.current.get(hash) ?? {
+            before: queue.find(matches),
+          };
+          const item = next.find(matches);
+          if (item && item.status !== "paused" && !pending.current.size) {
             toast({
               title: "Portable claim needs a manual retry",
               description:
                 "Browser storage is unavailable. Retry next to Points before leaving this page.",
             });
           }
-          memory.current = next.map((item) =>
-            item.status === "paused"
-              ? item
-              : {
+          change.after =
+            item && item.status !== "paused"
+              ? {
                   ...item,
                   status: "manual",
                   nextAttemptAt:
                     item.status === "issuing" ? 0 : item.nextAttemptAt,
-                },
-          );
-          setRecords(memory.current);
+                }
+              : item;
+          pending.current.set(hash, change);
+          setRecords(current().queue);
           return "memory" as const;
         }
         setRecords(next);
@@ -110,7 +143,7 @@ export function QuestClaimIssuanceProvider({
 
   React.useEffect(() => {
     const sync = () => {
-      const queue = current();
+      const { queue } = current();
       setRecords(queue);
       if (queue.some((record) => record.status === "paused")) setPaused(true);
     };
@@ -121,7 +154,7 @@ export function QuestClaimIssuanceProvider({
     window.addEventListener("storage", onStorage);
     setQuestClaimQueueRegistrar(({ rewardClaimTxHash, subjectDid }) => {
       const hash = rewardClaimTxHash.toLowerCase();
-      void updateRecords((queue) =>
+      void updateRecords(hash, (queue) =>
         queue.some((record) => record.rewardClaimTxHash === hash)
           ? queue
           : [
@@ -148,7 +181,7 @@ export function QuestClaimIssuanceProvider({
       const { rewardClaimTxHash, subjectDid } = candidate;
       const isManual = candidate.status === "manual";
       const attempts = candidate.attempts + 1;
-      const reservation = await updateRecords((queue) => {
+      const reservation = await updateRecords(rewardClaimTxHash, (queue) => {
         if (queue.some((item) => item.status === "paused")) {
           setPaused(true);
           return;
@@ -183,7 +216,7 @@ export function QuestClaimIssuanceProvider({
         return;
       }
       const finish = (next?: QueueRecord) =>
-        updateRecords((items) => {
+        updateRecords(rewardClaimTxHash, (items) => {
           const index = items.findIndex(
             (item) =>
               item.rewardClaimTxHash === rewardClaimTxHash &&
