@@ -1,7 +1,8 @@
 export const QUEST_CLAIM_API_PATH = "/api/vellum-quest-claim";
 
-// Temporary pause while the retry and timeout fixes in issue #72 are pending.
-export const PORTABLE_QUEST_CLAIMS_PAUSED = true;
+// Both the browser build and the function must explicitly opt in.
+export const PORTABLE_QUEST_CLAIMS_PAUSED =
+  process.env.NEXT_PUBLIC_VELLUM_QUEST_CLAIMS_ENABLED !== "true";
 
 export type QuestClaimRequest = {
   rewardClaimTxHash: string;
@@ -36,6 +37,8 @@ export function shouldRetryQuestClaimResponse(
   statusCode: number,
   response: QuestClaimResponse,
 ): boolean {
+  if (!response.success && response.error === "claim_transaction_rejected")
+    return false;
   if (response.success && !response.complete) return true;
   if (
     !response.success &&

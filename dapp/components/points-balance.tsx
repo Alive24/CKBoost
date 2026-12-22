@@ -52,12 +52,13 @@ import {
   listControlledDids,
   type ControlledDid,
 } from "@/lib/vellum/dids";
-import { PORTABLE_QUEST_CLAIMS_PAUSED } from "@/lib/vellum/quest-claims";
+import { useQuestClaimQueue } from "@/lib/providers/quest-claim-issuance-provider";
 import { registerQuestClaimIssuance } from "@/lib/vellum/quest-claim-queue";
 
 const log = createScopedLogger("PointsBalance");
 
 export function PointsBalance() {
+  const { paused, manual, retry } = useQuestClaimQueue();
   const { protocolCell, isAdmin } = useProtocol();
   const signer = ccc.useSigner();
   const { client } = ccc.useCcc();
@@ -477,7 +478,7 @@ export function PointsBalance() {
 
   const beginClaim = useCallback(async () => {
     const hasQuestPointsClaim = (claimablePool?.cells.length ?? 0) > 0;
-    if (PORTABLE_QUEST_CLAIMS_PAUSED || !hasQuestPointsClaim || !signer) {
+    if (paused || !hasQuestPointsClaim || !signer) {
       await handleClaim();
       return;
     }
@@ -506,7 +507,7 @@ export function PointsBalance() {
     } finally {
       if (mountedRef.current) setDidLoading(false);
     }
-  }, [claimablePool, handleClaim, signer]);
+  }, [claimablePool, handleClaim, paused, signer]);
 
   const claimRewardsOnly = useCallback(() => {
     setDidDialogOpen(false);
@@ -514,10 +515,10 @@ export function PointsBalance() {
   }, [handleClaim]);
 
   const confirmDidClaim = useCallback(() => {
-    if (!selectedDid) return;
+    if (paused || !selectedDid) return;
     setDidDialogOpen(false);
     void handleClaim(selectedDid);
-  }, [handleClaim, selectedDid]);
+  }, [handleClaim, paused, selectedDid]);
 
   const selectedIdentity = controlledDids.find(
     ({ did }) => did === selectedDid,
@@ -774,6 +775,19 @@ export function PointsBalance() {
         )}
       </button>
 
+      {!paused && manual && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          title={`Retry for ${manual.subjectDid} using reward ${manual.rewardClaimTxHash}`}
+          disabled={!retry}
+          onClick={retry}
+        >
+          Retry portable claim
+        </Button>
+      )}
+
       {/* Refresh button with metallic/shiny effect */}
       <Button
         variant="outline"
@@ -910,7 +924,7 @@ export function PointsBalance() {
             {controlledDids.length > 0 && (
               <Button
                 onClick={confirmDidClaim}
-                disabled={!selectedDid}
+                disabled={paused || !selectedDid}
                 className="sm:col-span-2 sm:row-start-1"
               >
                 Claim rewards and issue portable claim

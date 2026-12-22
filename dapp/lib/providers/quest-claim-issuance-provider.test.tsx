@@ -1,0 +1,256 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+
+import { registerQuestClaimIssuance } from "@/lib/vellum/quest-claim-queue";
+import {
+  CLIENT_TIMEOUT_MS,
+  STORAGE_KEY,
+} from "@/lib/vellum/quest-claim-retries";
+import {
+  QuestClaimIssuanceProvider,
+  useQuestClaimQueue,
+} from "./quest-claim-issuance-provider";
+
+let mockPaused = false;
+const mockToast = jest.fn();
+jest.mock("@/components/ui/use-toast", () => ({
+  useToast: () => ({ toast: mockToast }),
+}));
+jest.mock("@/lib/vellum/quest-claims", () => ({
+  ...jest.requireActual("@/lib/vellum/quest-claims"),
+  get PORTABLE_QUEST_CLAIMS_PAUSED() {
+    return mockPaused;
+  },
+}));
+
+const hash = `0x${"44".repeat(32)}`;
+const did = "did:ckb:tlitdhrdn7wdzmktk3kzhfua3ivpgiq2";
+const originalFetch = global.fetch;
+const post = jest.fn();
+const success = { success: true, complete: true, claims: [{}] };
+const pending = { success: true, complete: false, status: "pending" };
+
+function result(status: number, body: unknown, retryAfter?: string) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    json: async () => body,
+    headers: { get: () => retryAfter },
+  };
+}
+
+function Controls() {
+  const { paused, retry } = useQuestClaimQueue();
+  if (paused) return <span>Paused</span>;
+  return retry ? <button onClick={retry}>Retry</button> : null;
+}
+
+function mount() {
+  return render(
+    <QuestClaimIssuanceProvider>
+      <Controls />
+    </QuestClaimIssuanceProvider>,
+  );
+}
+
+function saved() {
+  return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+}
+
+async function advance(ms: number) {
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function queue() {
+  await act(async () => registerQuestClaimIssuance(hash, did));
+}
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  jest.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+  mockPaused = false;
+  global.fetch = post.mockReset();
+});
+
+afterEach(() => {
+  localStorage.clear();
+  jest.useRealTimers();
+  global.fetch = originalFetch;
+});
+
+test("bounds repeated gateway failures across reloads and allows one manual attempt", async () => {
+  post.mockResolvedValue(result(504, null));
+  const first = mount();
+  await queue();
+  await queue();
+  expect(post).toHaveBeenCalledTimes(1);
+  await advance(10_000);
+  first.unmount();
+  const second = mount();
+  for (const [index, wait] of [5_000, 30_000, 60_000, 120_000].entries()) {
+    await advance(wait - 1);
+    expect(post).toHaveBeenCalledTimes(index + 1);
+    await advance(1);
+    expect(post).toHaveBeenCalledTimes(index + 2);
+  }
+  expect(saved()[0]).toMatchObject({ attempts: 5, status: "manual" });
+  second.unmount();
+  mount();
+  await advance(86_400_000);
+  expect(post).toHaveBeenCalledTimes(5);
+  await act(async () => {
+    fireEvent.click(screen.getByText("Retry"));
+  });
+  await advance(86_400_000);
+  expect(post).toHaveBeenCalledTimes(6);
+  expect(saved()[0]).toMatchObject({ attempts: 6, status: "manual" });
+  expect(JSON.parse(post.mock.calls[5][1].body)).toEqual({
+    rewardClaimTxHash: hash,
+    subjectDid: did,
+  });
+});
+
+test("respects HTTP dates, delta seconds and longer body hints until confirmation", async () => {
+  post
+    .mockResolvedValueOnce(
+      result(
+        202,
+        { ...pending, retryAfterSeconds: 15 },
+        new Date(Date.now() + 90_000).toUTCString(),
+      ),
+    )
+    .mockResolvedValueOnce(
+      result(503, { success: false, retryAfterSeconds: 400 }, "45"),
+    )
+    .mockResolvedValueOnce(result(429, null, "120"))
+    .mockResolvedValueOnce(result(200, success));
+  mount();
+  await queue();
+  for (const [i, delay] of [90_000, 400_000, 120_000].entries()) {
+    await advance(delay - 1);
+    expect(post).toHaveBeenCalledTimes(i + 1);
+    await advance(1);
+  }
+  expect(post).toHaveBeenCalledTimes(4);
+  expect(saved()).toEqual([]);
+});
+
+test("reserves in-flight attempts and stops even when every fetch hangs", async () => {
+  post.mockImplementation(
+    (_, { signal }) =>
+      new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("timeout")));
+      }),
+  );
+  const page = mount();
+  await queue();
+  expect(saved()[0]).toMatchObject({ status: "issuing", attempts: 1 });
+  for (const wait of [15_000, 30_000, 60_000, 120_000]) {
+    await advance(CLIENT_TIMEOUT_MS);
+    await advance(wait);
+  }
+  await advance(CLIENT_TIMEOUT_MS);
+  page.unmount();
+  mount();
+  await advance(86_400_000);
+  expect(saved()[0]).toMatchObject({ status: "manual", attempts: 5 });
+  expect(post).toHaveBeenCalledTimes(5);
+});
+
+test("honors an in-flight reservation after reload even at the limit", async () => {
+  localStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify([
+      {
+        rewardClaimTxHash: hash,
+        subjectDid: did,
+        status: "issuing",
+        attempts: 5,
+        nextAttemptAt: Date.now() + 60_000,
+      },
+    ]),
+  );
+  mount();
+  await advance(59_999);
+  expect(screen.queryByText("Retry")).toBeNull();
+  await advance(1);
+  expect(screen.getByText("Retry")).toBeTruthy();
+  expect(post).not.toHaveBeenCalled();
+});
+
+test("stops the whole queue on a server pause and keeps the previous attempt count", async () => {
+  post.mockResolvedValue(
+    result(503, { success: false, error: "portable_claims_paused" }, "300"),
+  );
+  const page = mount();
+  await queue();
+  await act(async () =>
+    registerQuestClaimIssuance(`0x${"22".repeat(32)}`, did),
+  );
+  expect(saved()[0]).toMatchObject({ status: "paused", attempts: 0 });
+  expect(saved()).toHaveLength(2);
+  page.unmount();
+  mount();
+  expect(screen.getByText("Paused")).toBeTruthy();
+  await advance(86_400_000);
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(saved()).toHaveLength(2);
+});
+
+test("a paused build preserves the queue and resumes only on an enabled build", async () => {
+  const entry = JSON.stringify([
+    {
+      rewardClaimTxHash: hash,
+      subjectDid: did,
+      attempts: 1,
+      status: "waiting",
+      nextAttemptAt: 0,
+    },
+  ]);
+  localStorage.setItem(STORAGE_KEY, entry);
+  mockPaused = true;
+  const page = mount();
+  await advance(86_400_000);
+  expect(post).not.toHaveBeenCalled();
+  expect(localStorage.getItem(STORAGE_KEY)).toBe(entry);
+  page.unmount();
+  mockPaused = false;
+  post.mockResolvedValue(result(200, success));
+  mount();
+  await advance(0);
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(saved()).toEqual([]);
+});
+
+test("drops terminal errors without polling or retrying an invalid record", async () => {
+  post.mockResolvedValue(
+    result(409, { success: false, error: "completion_already_bound" }),
+  );
+  localStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify([null, { status: "waiting", subjectDid: "invalid" }]),
+  );
+  mount();
+  await queue();
+  await advance(86_400_000);
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(saved()).toEqual([]);
+});
+
+test("a duplicate stored entry cannot reactivate an exhausted claim", async () => {
+  const entry = {
+    rewardClaimTxHash: hash,
+    subjectDid: did,
+    nextAttemptAt: 0,
+    status: "waiting",
+  };
+  localStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify([{ ...entry, attempts: 8 }, { ...entry, attempts: 0 }]),
+  );
+  mount();
+  await advance(86_400_000);
+  expect(post).not.toHaveBeenCalled();
+  expect(screen.getByText("Retry")).toBeTruthy();
+});

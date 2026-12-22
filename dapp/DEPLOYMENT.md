@@ -89,6 +89,20 @@ Portable quest claims are Testnet-only. The Netlify function reconstructs the
 approval and final Points claim transactions from CKB, then issues one
 `ckboost.quest.v1` Claim Cell for each verified completion.
 
+Issuance defaults to paused. To enable it after review, set
+`NEXT_PUBLIC_VELLUM_QUEST_CLAIMS_ENABLED=true` for both builds and functions
+and redeploy. To suspend it again, unset that variable and redeploy. The
+Points button still claims regular rewards and saved portable claims stay
+in the browser.
+
+For an emergency stop, set `CKBOOST_VELLUM_QUEST_CLAIMS_PAUSED=true` in
+the function environment and redeploy. Both function URLs return HTTP 503
+with `portable_claims_paused` and a five-minute retry hint before reading
+the request or loading the issuer. Updated browsers stop processing the
+whole queue on this response. After clearing the override and redeploying,
+reload the original browser after the hint expires to resume. Older builds
+may keep sending requests until refreshed.
+
 Configure these variables in the Netlify dashboard:
 
 ```bash
@@ -135,15 +149,26 @@ so the function also receives a Blobs context.
   issuer request can reconcile or rebroadcast the same signed transaction, so
   recovery does not depend on the participant keeping the original browser
   session open.
-- HTTP `202` means confirmation or issuer coordination is still pending and is
-  retried automatically. A validation or DID-binding response is terminal for
-  that local queue item.
+- HTTP `202` means confirmation or issuer coordination is pending. Pending
+  responses, timeouts and transient failures share a five-attempt budget per
+  reward transaction. Delays start at 15 seconds and double up to 120 seconds.
+  Longer `Retry-After` or `retryAfterSeconds` values take priority. Reloads
+  preserve the attempt count and next attempt time in local storage.
+- After the limit, use **Retry portable claim** next to Points in the same
+  browser. Each click only retries the saved reward hash and DID once, after
+  any server delay. It does not sign or resubmit the reward transaction.
+  Validation errors and binding conflicts are terminal.
+- The function returns HTTP 503 with `issuer_timeout` and a 60-second retry
+  hint after 22 seconds. Check `quest_claim_timings` in Netlify logs for
+  elapsed time, pending operations and per-stage counts, totals and maxima.
+  RPC, user lookup, pool ancestry, preparation, storage and broadcast times
+  can overlap. Summing stage times overstates wall time.
 - A rejected Claim Cell transaction is not automatically replaced. This is a
   fail-closed condition because preparing another transaction without checking
   the first one could duplicate issuance or conflict with issuer inputs.
 
-For operator recovery, locate the request by `rewardClaimTxHash` in the
-`vellum-quest-claim` function logs. Completion records use
+For operator recovery, use the original public reward transaction hash
+from the participant. Completion records use
 `completions/<sha256(campaign_type_id:quest_id:ckboost_user_type_id)>`; the
 global signer record is `coordination/issuer`. Query the stored transaction
 hash on Testnet first. If it committed, call the endpoint again with the
