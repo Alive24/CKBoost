@@ -49,12 +49,15 @@ export type QuestClaimServiceDependencies = {
 
 type QuestClaimSuccessResponse = Extract<QuestClaimResponse, { success: true }>;
 
-function pending(claims: QuestClaimOutPoint[]): QuestClaimSuccessResponse {
+function pending(
+  claims: QuestClaimOutPoint[],
+  retryAfterSeconds = RETRY_AFTER_SECONDS,
+): QuestClaimSuccessResponse {
   return {
     success: true,
     complete: false,
     claims,
-    retryAfterSeconds: RETRY_AFTER_SECONDS,
+    retryAfterSeconds,
     status: "pending",
   };
 }
@@ -116,7 +119,18 @@ async function acquireIssuerLease(
           "Issuer lease references an invalid persisted quest claim transaction.",
         );
       }
-      await refreshPreparedRecord(dependencies, stored, now);
+      try {
+        await refreshPreparedRecord(dependencies, stored, now);
+      } catch (error) {
+        // Only the owner of the rejected completion should receive a terminal error.
+        if (
+          error instanceof QuestClaimError &&
+          error.code === "claim_transaction_rejected"
+        ) {
+          return undefined;
+        }
+        throw error;
+      }
     }
     if (
       !transaction ||
@@ -274,6 +288,16 @@ function assertSameSubject(
   }
 }
 
+function checkTransactionStatus(transaction?: ccc.ClientTransactionResponse) {
+  if (transaction?.status === "rejected") {
+    throw new QuestClaimError(
+      "claim_transaction_rejected",
+      500,
+      "The persisted Claim Cell transaction was rejected and requires operator review.",
+    );
+  }
+}
+
 async function refreshPreparedRecord(
   dependencies: QuestClaimServiceDependencies,
   stored: StoredValue<ClaimIssuanceRecord>,
@@ -291,13 +315,7 @@ async function refreshPreparedRecord(
     record.transactionHash,
   );
   if (transaction?.status === "unknown") transaction = undefined;
-  if (transaction?.status === "rejected") {
-    throw new QuestClaimError(
-      "claim_transaction_rejected",
-      500,
-      "The persisted Claim Cell transaction was rejected and requires operator review.",
-    );
-  }
+  checkTransactionStatus(transaction);
   if (transaction?.status === "committed") {
     const confirmed: ClaimIssuanceRecord = {
       ...record,
@@ -347,11 +365,12 @@ async function refreshPreparedRecord(
       );
       if (transaction?.status === "unknown") transaction = undefined;
       if (!transaction) throw error;
+      checkTransactionStatus(transaction);
     }
 
     const submitted: ClaimIssuanceRecord = {
       ...record,
-      status: "submitted",
+      status: transaction?.status === "committed" ? "confirmed" : "submitted",
       updatedAt: now,
     };
     await dependencies.store.updateClaim(
@@ -469,11 +488,10 @@ export async function issueQuestClaims(
       const existing = outPoint(stored.value);
       if (existing) claims.push(existing);
       if (stored.value.status === "confirmed") continue;
-      if (
-        stored.value.status !== "preparing" ||
-        (stored.value.expiresAt ?? 0) > now
-      ) {
-        return pending(claims);
+      if (stored.value.status !== "preparing") return pending(claims);
+      const remaining = (stored.value.expiresAt ?? 0) - now;
+      if (remaining > 0) {
+        return pending(claims, Math.max(RETRY_AFTER_SECONDS, remaining));
       }
     }
 
@@ -533,7 +551,7 @@ export async function issueQuestClaims(
     );
     const submitted = outPoint(prepared.value);
     if (submitted) claims.push(submitted);
-    return pending(claims);
+    if (prepared.value.status !== "confirmed") return pending(claims);
   }
 
   return {
