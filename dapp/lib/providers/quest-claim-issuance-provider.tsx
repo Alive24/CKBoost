@@ -4,6 +4,7 @@ import React from "react";
 
 import { useToast } from "@/components/ui/use-toast";
 import {
+  PORTABLE_QUEST_CLAIMS_PAUSED,
   QUEST_CLAIM_API_PATH,
   shouldRetryQuestClaimResponse,
   type QuestClaimResponse,
@@ -233,6 +234,7 @@ export function QuestClaimIssuanceProvider({
   }, [toast, updateRecords]);
 
   React.useEffect(() => {
+    if (PORTABLE_QUEST_CLAIMS_PAUSED) return;
     void processNext();
     const interval = window.setInterval(() => {
       void processNext();

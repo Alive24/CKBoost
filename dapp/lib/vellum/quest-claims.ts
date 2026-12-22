@@ -1,5 +1,8 @@
 export const QUEST_CLAIM_API_PATH = "/api/vellum-quest-claim";
 
+// Temporary pause while the retry and timeout fixes in issue #72 are pending.
+export const PORTABLE_QUEST_CLAIMS_PAUSED = true;
+
 export type QuestClaimRequest = {
   rewardClaimTxHash: string;
   subjectDid: string;

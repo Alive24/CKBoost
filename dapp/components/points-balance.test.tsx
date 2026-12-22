@@ -129,6 +129,13 @@ jest.mock("@/lib/vellum/quest-claim-queue", () => ({
     mockRegisterQuestClaimIssuance(...args),
 }));
 
+let mockPortableClaimsPaused = false;
+jest.mock("@/lib/vellum/quest-claims", () => ({
+  get PORTABLE_QUEST_CLAIMS_PAUSED() {
+    return mockPortableClaimsPaused;
+  },
+}));
+
 async function openPortableClaimDialog() {
   render(<PointsBalance />);
   const claimButton = await screen.findByRole("button", {
@@ -151,6 +158,7 @@ afterAll(() => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockPortableClaimsPaused = false;
   mockClaimPointsBatch.mockResolvedValue(REWARD_TX_HASH);
   mockListControlledDids.mockResolvedValue([
     { did: DID, displayName: DISPLAY_NAME },
@@ -242,4 +250,17 @@ test("an identity without a profile name falls back to its DID", async () => {
   expect(screen.getByText("did:ckb:tlitp7j8…entity")).not.toBeNull();
   expect(screen.getByLabelText(DID).getAttribute("title")).toBe(DID);
   expect(screen.queryByText(DISPLAY_NAME)).toBeNull();
+});
+
+test("the temporary pause still lets users claim ordinary rewards", async () => {
+  mockPortableClaimsPaused = true;
+  render(<PointsBalance />);
+  const claimButton = await screen.findByRole("button", {
+    name: /100 claimable/i,
+  });
+  fireEvent.click(claimButton);
+
+  await waitFor(() => expect(mockClaimPointsBatch).toHaveBeenCalledTimes(1));
+  expect(mockListControlledDids).not.toHaveBeenCalled();
+  expect(mockRegisterQuestClaimIssuance).not.toHaveBeenCalled();
 });

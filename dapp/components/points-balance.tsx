@@ -52,6 +52,7 @@ import {
   listControlledDids,
   type ControlledDid,
 } from "@/lib/vellum/dids";
+import { PORTABLE_QUEST_CLAIMS_PAUSED } from "@/lib/vellum/quest-claims";
 import { registerQuestClaimIssuance } from "@/lib/vellum/quest-claim-queue";
 
 const log = createScopedLogger("PointsBalance");
@@ -476,7 +477,7 @@ export function PointsBalance() {
 
   const beginClaim = useCallback(async () => {
     const hasQuestPointsClaim = (claimablePool?.cells.length ?? 0) > 0;
-    if (!hasQuestPointsClaim || !signer) {
+    if (PORTABLE_QUEST_CLAIMS_PAUSED || !hasQuestPointsClaim || !signer) {
       await handleClaim();
       return;
     }
