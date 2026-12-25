@@ -1,3 +1,5 @@
+/** @jest-environment node */
+
 import type { ccc } from "@ckb-ccc/core";
 
 import type { QuestClaimRequest } from "@/lib/vellum/quest-claims";
@@ -7,6 +9,7 @@ import {
   issueQuestClaims,
   type QuestClaimServiceDependencies,
 } from "./service";
+import { ClaimExecution, REQUEST_BUDGET_MS } from "./execution";
 import { MemoryQuestClaimStore } from "./memory-store";
 import type { IssuerLeaseRecord } from "./store";
 
@@ -69,7 +72,12 @@ function request(
 }
 
 function fixture(store = new MemoryQuestClaimStore()) {
-  let transactionStatus: "committed" | "pending" | "unknown" | undefined;
+  let transactionStatus:
+    | "committed"
+    | "pending"
+    | "unknown"
+    | "rejected"
+    | undefined;
   let now = 2_000_000_100;
   const prepare = jest.fn(async () => PREPARED);
   const broadcast = jest.fn(
@@ -117,6 +125,58 @@ function fixture(store = new MemoryQuestClaimStore()) {
 }
 
 describe("issueQuestClaims", () => {
+  test("a timed-out preparation waits for the reservation before trying again", async () => {
+    const setup = fixture();
+    const now = setup.dependencies.now();
+    await setup.store.createClaim({
+      version: 1,
+      status: "preparing",
+      completionKey: COMPLETION.key,
+      subjectDid: SUBJECT,
+      payload: COMPLETION.payload,
+      leaseToken: "previous",
+      expiresAt: now + 90,
+      updatedAt: now,
+    });
+    const result = await issueQuestClaims(request(), {}, setup.dependencies);
+    expect(result).toMatchObject({ complete: false, retryAfterSeconds: 90 });
+    expect(setup.prepare).not.toHaveBeenCalled();
+    setup.advance(90);
+    await issueQuestClaims(request(), {}, setup.dependencies);
+    expect(setup.prepare).toHaveBeenCalledTimes(1);
+  });
+
+  test("reconciles a committed transaction immediately after losing the broadcast response", async () => {
+    const setup = fixture();
+    setup.broadcast.mockImplementationOnce(async () => {
+      setup.setTransactionStatus("committed");
+      throw new Error("RPC unavailable");
+    });
+    const result = await issueQuestClaims(request(), {}, setup.dependencies);
+    expect(result).toMatchObject({
+      complete: true,
+      claims: [{ transactionHash: CLAIM_TX_HASH }],
+    });
+    expect(setup.broadcast).toHaveBeenCalledTimes(1);
+    expect(setup.prepare).toHaveBeenCalledTimes(1);
+  });
+
+  test("a known rejection after broadcast never becomes submitted", async () => {
+    const setup = fixture();
+    setup.broadcast.mockImplementationOnce(async () => {
+      setup.setTransactionStatus("rejected");
+      throw new Error("RPC unavailable");
+    });
+    await expect(
+      issueQuestClaims(request(), {}, setup.dependencies),
+    ).rejects.toMatchObject({
+      code: "claim_transaction_rejected",
+    });
+    expect((await setup.store.getClaim(COMPLETION.key))?.value.status).toBe(
+      "prepared",
+    );
+  });
+
   test("persists before broadcast and confirms without signing twice", async () => {
     const setup = fixture();
     const first = await issueQuestClaims(request(), {}, setup.dependencies);
@@ -143,6 +203,56 @@ describe("issueQuestClaims", () => {
     });
     expect(setup.prepare).toHaveBeenCalledTimes(1);
     expect(setup.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  test("recovers an uncertain broadcast after the deadline without signing or sending twice", async () => {
+    jest.useFakeTimers();
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const setup = fixture();
+      const execution = new ClaimExecution();
+      setup.broadcast.mockImplementationOnce(() =>
+        execution.measure(
+          "broadcast",
+          () =>
+            new Promise<ccc.Hex>((_, reject) => {
+              execution.signal.addEventListener("abort", () =>
+                reject(execution.signal.reason),
+              );
+            }),
+        ),
+      );
+      const first = execution.run(() =>
+        issueQuestClaims(request(), {}, setup.dependencies),
+      );
+      const failure = expect(first).rejects.toMatchObject({
+        code: "issuer_timeout",
+      });
+      await jest.advanceTimersByTimeAsync(REQUEST_BUDGET_MS);
+      await failure;
+      expect((await setup.store.getClaim(COMPLETION.key))?.value).toMatchObject(
+        {
+          status: "prepared",
+          signedTransaction: PREPARED.signedTransaction,
+          transactionHash: CLAIM_TX_HASH,
+        },
+      );
+      expect((await setup.store.getLease())?.value.transactionHash).toBe(
+        CLAIM_TX_HASH,
+      );
+      setup.setTransactionStatus("committed");
+      await expect(
+        issueQuestClaims(request(), {}, setup.dependencies),
+      ).resolves.toMatchObject({
+        complete: true,
+        claims: [{ transactionHash: CLAIM_TX_HASH }],
+      });
+      expect(setup.broadcast).toHaveBeenCalledTimes(1);
+      expect(setup.prepare).toHaveBeenCalledTimes(1);
+    } finally {
+      info.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   test("does not let a retry bind the completion to another DID", async () => {
@@ -190,6 +300,30 @@ describe("issueQuestClaims", () => {
     });
     expect(setup.prepare).toHaveBeenCalledTimes(1);
     expect(setup.broadcast).toHaveBeenCalledTimes(2);
+  });
+
+  test("a prior claim rejection does not terminate the next user's request", async () => {
+    const setup = fixture();
+    setup.broadcast.mockRejectedValueOnce(new Error("Ambiguous broadcast"));
+    await expect(
+      issueQuestClaims(request(), {}, setup.dependencies),
+    ).rejects.toThrow("Ambiguous broadcast");
+    setup.dependencies.reconstruct = jest.fn(async () => [
+      UNRELATED_COMPLETION,
+    ]);
+    setup.broadcast.mockImplementationOnce(async () => {
+      setup.setTransactionStatus("rejected");
+      throw new Error("Previously submitted transaction rejected");
+    });
+    await expect(
+      issueQuestClaims(
+        request(OTHER_SUBJECT, UNRELATED_TX_HASH),
+        {},
+        setup.dependencies,
+      ),
+    ).resolves.toMatchObject({ status: "pending", complete: false });
+    expect(await setup.store.getClaim(UNRELATED_COMPLETION.key)).toBeNull();
+    expect(setup.prepare).toHaveBeenCalledTimes(1);
   });
 
   test("lets an unrelated request recover a missing bound transaction", async () => {

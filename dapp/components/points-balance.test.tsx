@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import { QuestClaimIssuanceProvider } from "@/lib/providers/quest-claim-issuance-provider";
+import { STORAGE_KEY } from "@/lib/vellum/quest-claim-retries";
 import { PointsBalance } from "./points-balance";
 
 const DID = "did:ckb:tlitp7j8exampleidentity";
@@ -125,12 +127,14 @@ jest.mock("@/lib/vellum/dids", () => ({
 }));
 
 jest.mock("@/lib/vellum/quest-claim-queue", () => ({
+  ...jest.requireActual("@/lib/vellum/quest-claim-queue"),
   registerQuestClaimIssuance: (...args: unknown[]) =>
     mockRegisterQuestClaimIssuance(...args),
 }));
 
 let mockPortableClaimsPaused = false;
 jest.mock("@/lib/vellum/quest-claims", () => ({
+  ...jest.requireActual("@/lib/vellum/quest-claims"),
   get PORTABLE_QUEST_CLAIMS_PAUSED() {
     return mockPortableClaimsPaused;
   },
@@ -263,4 +267,56 @@ test("the temporary pause still lets users claim ordinary rewards", async () => 
   await waitFor(() => expect(mockClaimPointsBatch).toHaveBeenCalledTimes(1));
   expect(mockListControlledDids).not.toHaveBeenCalled();
   expect(mockRegisterQuestClaimIssuance).not.toHaveBeenCalled();
+});
+
+test("manual recovery sends the original pair without a wallet or Points transaction", async () => {
+  const original = global.fetch;
+  const subjectDid = "did:ckb:tlitdhrdn7wdzmktk3kzhfua3ivpgiq2";
+  const pair = { rewardClaimTxHash: REWARD_TX_HASH, subjectDid };
+  localStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify([
+      {
+        ...pair,
+        status: "waiting",
+        attempts: 50,
+        nextAttemptAt: 0,
+      },
+    ]),
+  );
+  global.fetch = jest.fn().mockResolvedValue({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    json: async () => ({
+      success: true,
+      complete: true,
+      status: "confirmed",
+      claims: [{ transactionHash: `0x${"55".repeat(32)}`, outputIndex: 0 }],
+    }),
+  });
+  try {
+    render(
+      <QuestClaimIssuanceProvider>
+        <PointsBalance />
+      </QuestClaimIssuanceProvider>,
+    );
+    const retry = await screen.findByRole("button", {
+      name: "Retry portable claim",
+    });
+    expect(global.fetch).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(localStorage.getItem(STORAGE_KEY)).toBe("[]"));
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(global.fetch).toHaveBeenCalledWith(
+      "/api/vellum-quest-claim",
+      expect.objectContaining({ method: "POST", body: JSON.stringify(pair) }),
+    );
+    expect(mockClaimPointsBatch).not.toHaveBeenCalled();
+    expect(mockRegisterQuestClaimIssuance).not.toHaveBeenCalled();
+    expect(mockListControlledDids).not.toHaveBeenCalled();
+  } finally {
+    global.fetch = original;
+    localStorage.removeItem(STORAGE_KEY);
+  }
 });

@@ -49,6 +49,16 @@ describe("shouldRetryQuestClaimResponse", () => {
     ).toBe(true);
   });
 
+  test("stops when a rejected transaction needs operator review", () => {
+    expect(
+      shouldRetryQuestClaimResponse(500, {
+        success: false,
+        error: "claim_transaction_rejected",
+        message: "Operator review required.",
+      }),
+    ).toBe(false);
+  });
+
   test("does not retry a terminal binding conflict", () => {
     expect(
       shouldRetryQuestClaimResponse(409, {

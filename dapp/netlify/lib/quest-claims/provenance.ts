@@ -17,6 +17,7 @@ import {
   CKBOOST_USER_TYPE_CODE_HASH,
 } from "./config";
 import { deriveApprovalChange, type ApprovalChange } from "./approval";
+import type { ClaimExecution } from "./execution";
 import { QuestClaimError } from "./errors";
 import {
   assertPoolContinuation,
@@ -396,7 +397,10 @@ export async function reconstructQuestCompletions(
   request: QuestClaimRequest,
   requiredConfirmations: number,
   trustedProtocolTypeHash: ccc.HexLike,
+  execution?: ClaimExecution,
 ): Promise<QuestCompletionEvidence[]> {
+  const measure = <T>(name: string, work: () => Promise<T>) =>
+    execution ? execution.measure(name, work) : work();
   const expectedProtocolTypeHash = normalizeHex(trustedProtocolTypeHash);
   const { resolveDidCkb } = await import("@ckb-ccc/did-ckb");
   const subject = await resolveDidCkb({ client, did: request.subjectDid });
@@ -498,10 +502,12 @@ export async function reconstructQuestCompletions(
     if (claimedAmount > 0n) {
       poolInputs.push({
         ...input,
-        approvalTxHash: await resolvePoolApprovalTxHash(
-          client,
-          input.previousOutput,
-          transactionCache,
+        approvalTxHash: await measure("poolAncestry", () =>
+          resolvePoolApprovalTxHash(
+            client,
+            input.previousOutput,
+            transactionCache,
+          ),
         ),
         claimedAmount,
       });
@@ -578,17 +584,25 @@ export async function reconstructQuestCompletions(
       );
     }
 
-    const matchingUsers: ccc.Hex[] = [];
-    for (const userTypeId of transition.change.addedUserTypeIds) {
-      const lock = await resolveUserLock(
-        client,
-        transition.protocolTypeHash,
-        normalizeHex(userTypeId),
-      );
-      if (normalizeHex(lock.hash()) === controllerHash) {
-        matchingUsers.push(normalizeHex(userTypeId));
+    const matchingUsers = await measure("approvedUsers", async () => {
+      const matches: ccc.Hex[] = [];
+      const ids = transition.change.addedUserTypeIds.map(normalizeHex);
+      const batchSize = 6;
+      for (let i = 0; i < ids.length; i += batchSize) {
+        const batch = ids.slice(i, i + batchSize);
+        const locks = await Promise.all(
+          batch.map((id) =>
+            resolveUserLock(client, transition.protocolTypeHash, id),
+          ),
+        );
+        matches.push(
+          ...batch.filter(
+            (_, j) => normalizeHex(locks[j].hash()) === controllerHash,
+          ),
+        );
       }
-    }
+      return matches;
+    });
     if (matchingUsers.length === 0) {
       throw new QuestClaimError(
         "user_provenance_invalid",
